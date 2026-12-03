@@ -7,7 +7,7 @@ import { AppModule } from '../../src/app.module';
 import { DeviceService } from '../../src/modules/device/device.service';
 import { id16FromText, id16ToText } from '../../src/primitives/id16';
 import { randomBytes, createHash } from 'crypto';
-import { describe, it, beforeAll, afterAll, expect, jest } from '@jest/globals';
+import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';
 
 process.env.NODE_ENV = 'test';
 
@@ -17,45 +17,15 @@ describe('Gaza Bread Distribution System - E2E Simulation (Scenarios S3 - S9)', 
   let deviceCredential: string;
   let deviceIdText: string;
   let deviceIdBytes: Buffer;
-  
+
   const dpId = 'dp' + randomBytes(2).toString('hex');
   const dayStr = '2026-06-01';
   const dayNo = 20600;
 
   beforeAll(async () => {
-    const mockRedisClient: Record<string, any> = {
-      get: jest.fn<any>().mockResolvedValue(null),
-      set: jest.fn<any>().mockResolvedValue('OK'),
-      ping: jest.fn<any>().mockResolvedValue('PONG'),
-      info: jest.fn<any>().mockResolvedValue('redis_version:7.0.0\nredis_mode:standalone\r\n' as any),
-      config: jest.fn<any>().mockResolvedValue('OK'),
-      client: jest.fn<any>().mockResolvedValue('OK'),
-      multi: jest.fn<any>().mockReturnValue({
-        exec: jest.fn<any>().mockResolvedValue([]),
-        set: jest.fn<any>().mockReturnThis(),
-        get: jest.fn<any>().mockReturnThis(),
-      }),
-      eval: jest.fn<any>().mockResolvedValue(1),
-      evalsha: jest.fn<any>().mockResolvedValue(1),
-      script: jest.fn<any>().mockResolvedValue('OK'),
-      on: jest.fn<any>(),
-      once: jest.fn<any>(),
-      addListener: jest.fn<any>(),
-      removeListener: jest.fn<any>(),
-      connect: jest.fn<any>().mockResolvedValue(undefined),
-      disconnect: jest.fn<any>(),
-      quit: jest.fn<any>().mockResolvedValue('OK'),
-      status: 'ready',
-    };
-
-    mockRedisClient.duplicate = jest.fn<any>().mockImplementation(() => mockRedisClient);
-
     const moduleFixture: TestingModule = await Test.createTestingModule({
       imports: [AppModule],
-    })
-      .overrideProvider('REDIS_CLIENT')
-      .useValue(mockRedisClient)
-      .compile();
+    }).compile();
 
     app = moduleFixture.createNestApplication();
     await app.init();
@@ -65,7 +35,7 @@ describe('Gaza Bread Distribution System - E2E Simulation (Scenarios S3 - S9)', 
 
     await pool.query(
       `INSERT INTO dp (dp_id, label) VALUES ($1, 'Simulation DP') ON CONFLICT (dp_id) DO NOTHING;`,
-      [dpId]
+      [dpId],
     );
 
     const enrollCode = 'SIMCODE_' + randomBytes(4).toString('hex');
@@ -324,7 +294,7 @@ describe('Gaza Bread Distribution System - E2E Simulation (Scenarios S3 - S9)', 
         seq: i,
         dp: dpId,
         day: dayStr,
-        wallMs: Date.now() + (i * 5),
+        wallMs: Date.now() + i * 5,
         tLo: 1000 + i,
         tHi: 1100 + i,
         clk: 'TRUSTED',

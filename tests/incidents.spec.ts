@@ -16,7 +16,7 @@ describe('CT-INCIDENT / Incident Detection & Quarantine Matrix (INV-17, §D4.3, 
 
   beforeAll(async () => {
     pool = new Pool({
-      connectionString: process.env.DATABASE_URL || 'postgresql://postgres:postgres@127.0.0.1:5433/postgres',
+      connectionString: process.env.DATABASE_URL || 'postgresql://postgres:postgres@127.0.0.1:5432/gaza_bread',
       max: 10,
     });
     service = new IncidentDetectionService(pool);

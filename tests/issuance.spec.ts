@@ -1,4 +1,4 @@
-﻿import { describe, it, expect, beforeAll, afterAll } from '@jest/globals';
+import { describe, it, expect, beforeAll, afterAll } from '@jest/globals';
 import { Pool } from 'pg';
 import { AtomicIssuanceService } from '../src/modules/allocation/atomic-issuance.service';
 import { id16ToText } from '../src/primitives/id16';
@@ -11,7 +11,7 @@ describe('CT-DB / Concurrency & Capacity Invariants (INV-1, INV-2, DB-1, DB-2, D
 
   beforeAll(async () => {
     pool = new Pool({
-      connectionString: process.env.DATABASE_URL || 'postgresql://postgres:postgres@127.0.0.1:5433/postgres',
+      connectionString: process.env.DATABASE_URL || 'postgresql://postgres:postgres@127.0.0.1:5432/gaza_bread',
       max: 50,
     });
     service = new AtomicIssuanceService(pool);

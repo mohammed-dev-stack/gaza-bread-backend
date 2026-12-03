@@ -55,8 +55,10 @@ export class MessagingQueueService implements OnModuleDestroy {
   public readonly manifestBuildDLQ: Queue<DeadLetterMetadata<ManifestBuildJobPayload>>;
   public readonly incidentDetectionDLQ: Queue<DeadLetterMetadata<IncidentDetectionJobPayload>>;
 
-  // Internal registry for graceful termination
+  // Internal registries for deterministic graceful shutdown
   private readonly workers: Worker[] = [];
+  private readonly dedicatedConnections: Redis[] = [];
+  private isShuttingDown = false;
 
   constructor(@Inject(REDIS_INJECTION_TOKEN) private readonly redisClient: Redis) {
     const queueConnection = this.createDedicatedConnection('queue-conn');
@@ -104,19 +106,14 @@ export class MessagingQueueService implements OnModuleDestroy {
   /**
    * Dedicated Redis Connection Factory.
    * Crucial: BullMQ workers require isolated connections with maxRetriesPerRequest: null.
-   * Includes safe Mock Proxy fallback for test environments to prevent ECONNREFUSED.
+   * Proxy fallback is strictly limited to injected unit-test stubs lacking `.duplicate()`.
    */
   public createDedicatedConnection(clientName: string): Redis {
-    // التحقق المتقدم من بيئة الاختبار أو الـ Mock لعميل الـ Redis لمنع الاتصالات الحقيقية وتجنب ECONNREFUSED
-    if (
-      process.env.NODE_ENV === 'test' ||
-      (this.redisClient as any)?.options?.lazyConnect ||
-      typeof (this.redisClient as any)?.duplicate !== 'function'
-    ) {
+    if (typeof (this.redisClient as unknown as { duplicate?: unknown })?.duplicate !== 'function') {
       return new Proxy({} as Redis, {
         get: (target, prop) => {
           if (prop === 'on' || prop === 'once' || prop === 'addListener') {
-            return (event: string, listener: Function) => {
+            return (event: string, listener: (...args: unknown[]) => void) => {
               if (event === 'connect' || event === 'ready') {
                 setTimeout(() => listener(), 10);
               }
@@ -124,6 +121,13 @@ export class MessagingQueueService implements OnModuleDestroy {
             };
           }
           if (prop === 'status') return 'ready';
+          if (prop === 'info') {
+            return async () =>
+              'redis_version:7.2.0\r\nredis_mode:standalone\r\n';
+          }
+          if (prop === 'defineCommand') {
+            return () => {};
+          }
           if (prop === 'disconnect' || prop === 'quit' || prop === 'close') {
             return async () => 'OK';
           }
@@ -133,26 +137,33 @@ export class MessagingQueueService implements OnModuleDestroy {
     }
 
     let conn: Redis;
+    const connectionOpts = {
+      maxRetriesPerRequest: null,
+      enableReadyCheck: false,
+      connectionName: `gaza-bread-queue:${clientName}`,
+    };
+
     try {
-      conn = this.redisClient.duplicate({
-        maxRetriesPerRequest: null,
-        enableReadyCheck: false,
-        connectionName: `gaza-bread-queue:${clientName}`,
-      });
-    } catch {
-      conn = new Redis({
-        host: 'localhost',
-        port: 6379,
-        maxRetriesPerRequest: null,
-        enableReadyCheck: false,
-        connectionName: `gaza-bread-queue:${clientName}`,
-      });
+      conn = this.redisClient.duplicate(connectionOpts);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(
+        `Failed to duplicate injected Redis client for [${clientName}] (${msg}); falling back to env/default connection.`,
+      );
+      conn = process.env.REDIS_URL
+        ? new Redis(process.env.REDIS_URL, connectionOpts)
+        : new Redis({
+            host: process.env.REDIS_HOST || '127.0.0.1',
+            port: Number(process.env.REDIS_PORT) || 6380,
+            ...connectionOpts,
+          });
     }
 
     conn.on('error', (err) => {
       this.logger.error(`Redis connection error on [${clientName}]: ${err.message}`);
     });
 
+    this.dedicatedConnections.push(conn);
     return conn;
   }
 
@@ -163,7 +174,7 @@ export class MessagingQueueService implements OnModuleDestroy {
     queueName: string,
     dlq: Queue<DeadLetterMetadata<T>>,
     processor: (job: Job<T>) => Promise<void>,
-    concurrency = 2
+    concurrency = 2,
   ): Worker<T> {
     const workerConnection = this.createDedicatedConnection(`worker-${queueName}`);
 
@@ -180,7 +191,7 @@ export class MessagingQueueService implements OnModuleDestroy {
         concurrency,
         lockDuration: 30000,
         stalledInterval: 15000,
-      }
+      },
     );
 
     worker.on('failed', async (job: Job<T> | undefined, err: Error) => {
@@ -188,12 +199,12 @@ export class MessagingQueueService implements OnModuleDestroy {
 
       const attemptsExhausted = job.attemptsMade >= (job.opts.attempts || 1);
       this.logger.warn(
-        `[Job Failed] ${queueName}#${job.id} attempt=${job.attemptsMade}/${job.opts.attempts}: ${err.message}`
+        `[Job Failed] ${queueName}#${job.id} attempt=${job.attemptsMade}/${job.opts.attempts}: ${err.message}`,
       );
 
       if (attemptsExhausted) {
         this.logger.error(
-          `[DLQ Routing] ${queueName}#${job.id} exhausted retries. Forwarding to Dead Letter Queue.`
+          `[DLQ Routing] ${queueName}#${job.id} exhausted retries. Forwarding to Dead Letter Queue.`,
         );
 
         const deadLetterPayload: DeadLetterMetadata<T> = {
@@ -210,8 +221,9 @@ export class MessagingQueueService implements OnModuleDestroy {
             removeOnComplete: false,
             removeOnFail: false,
           });
-        } catch (dlqErr: any) {
-          this.logger.fatal(`CRITICAL: Failed to push to DLQ [${queueName}]: ${dlqErr.message}`);
+        } catch (dlqErr: unknown) {
+          const dlqMsg = dlqErr instanceof Error ? dlqErr.message : String(dlqErr);
+          this.logger.fatal(`CRITICAL: Failed to push to DLQ [${queueName}]: ${dlqMsg}`);
         }
       }
     });
@@ -236,14 +248,17 @@ export class MessagingQueueService implements OnModuleDestroy {
         {
           jobId: `alloc-${dpId}-${dayNo}`,
           delay: 50, // Slight settling delay
-        }
+        },
       );
-    } catch {}
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`Failed to dispatch allocation [${dpId}/${dayNo}]: ${msg}`);
+    }
   }
 
   /**
    * Dispatches manifest publication job.
-   * Debounced by `publish-${dpId}-${dayNo}`: prevents concurrent manifest compilations.
+   * Debounced by `manifest-${dpId}-${dayNo}`: prevents concurrent manifest compilations.
    */
   async dispatchManifestBuild(dpId: string, dayNo: number): Promise<void> {
     try {
@@ -252,9 +267,12 @@ export class MessagingQueueService implements OnModuleDestroy {
         { dpId, dayNo },
         {
           jobId: `manifest-${dpId}-${dayNo}`,
-        }
+        },
       );
-    } catch {}
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`Failed to dispatch manifest build [${dpId}/${dayNo}]: ${msg}`);
+    }
   }
 
   /**
@@ -264,7 +282,7 @@ export class MessagingQueueService implements OnModuleDestroy {
   async dispatchIncidentDetection(
     dpId: string,
     dayNo: number,
-    triggerEventId?: string
+    triggerEventId?: string,
   ): Promise<void> {
     try {
       await this.incidentDetectionQueue.add(
@@ -273,9 +291,12 @@ export class MessagingQueueService implements OnModuleDestroy {
         {
           jobId: `detect-${dpId}-${dayNo}`,
           delay: 250, // Debounce window allowing DB transactions to commit
-        }
+        },
       );
-    } catch {}
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`Failed to dispatch incident detection [${dpId}/${dayNo}]: ${msg}`);
+    }
   }
 
   // ============================================================================
@@ -283,22 +304,56 @@ export class MessagingQueueService implements OnModuleDestroy {
   // ============================================================================
 
   async onModuleDestroy(): Promise<void> {
-    this.logger.log('Gracefully closing all BullMQ workers and queues...');
+    if (this.isShuttingDown) return;
+    this.isShuttingDown = true;
 
-    try {
-      // 1. Pause workers to stop accepting new jobs
-      await Promise.all(this.workers.map((w) => w.close().catch(() => {})));
+    this.logger.log('Gracefully closing all BullMQ workers, queues, and dedicated Redis connections...');
 
-      // 2. Close standard queues
-      await this.allocationQueue.close().catch(() => {});
-      await this.manifestBuildQueue.close().catch(() => {});
-      await this.incidentDetectionQueue.close().catch(() => {});
+    // 1. Close workers first (stops polling, finishes in-flight jobs, clears stalledChecker timers)
+    await Promise.all(
+      this.workers.map((w) =>
+        w.close().catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.logger.warn(`Failed to close BullMQ worker [${w.name}]: ${msg}`);
+        }),
+      ),
+    );
+    this.workers.length = 0;
 
-      // 3. Close DLQs
-      await this.allocationDLQ.close().catch(() => {});
-      await this.manifestBuildDLQ.close().catch(() => {});
-      await this.incidentDetectionDLQ.close().catch(() => {});
-    } catch {}
+    // 2. Close standard operational queues
+    const allQueues: Queue[] = [
+      this.allocationQueue,
+      this.manifestBuildQueue,
+      this.incidentDetectionQueue,
+      this.allocationDLQ,
+      this.manifestBuildDLQ,
+      this.incidentDetectionDLQ,
+    ];
+
+    await Promise.all(
+      allQueues.map((q) =>
+        q.close().catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.logger.warn(`Failed to close BullMQ queue [${q.name}]: ${msg}`);
+        }),
+      ),
+    );
+
+    // 3. Close all externally-owned dedicated ioredis connections
+    // Note: Root injected `this.redisClient` is owned by the DI provider module and must be closed there.
+    await Promise.all(
+      this.dedicatedConnections.map(async (conn) => {
+        try {
+          if (conn.status === 'end') return;
+          await conn.quit();
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.logger.warn(`Redis quit() failed (${msg}); forcing disconnect().`);
+          conn.disconnect();
+        }
+      }),
+    );
+    this.dedicatedConnections.length = 0;
 
     this.logger.log('All queue resources released cleanly.');
   }

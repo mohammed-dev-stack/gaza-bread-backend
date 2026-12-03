@@ -18,7 +18,7 @@ describe('CT-INGEST / Event Storage Matrix & Ack Invariants (INV-16, §D4.2, DB-
 
   beforeAll(async () => {
     pool = new Pool({
-      connectionString: process.env.DATABASE_URL || 'postgresql://postgres:postgres@127.0.0.1:5433/postgres',
+      connectionString: process.env.DATABASE_URL || 'postgresql://postgres:postgres@127.0.0.1:5432/gaza_bread',
       max: 10,
     });
     service = new IngestionService(pool, mockQueueService);
